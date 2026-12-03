@@ -1,26 +1,18 @@
 name: Build WebGL
 
-# Manual until the first run publishes a good `webgl` release.
-# After that, pushes to main that change the game can use:
-#   push:
-#     branches: [main]
-#     paths:
-#       - "Assets/**"
-#       - "Packages/**"
-#       - "ProjectSettings/**"
-#       - ".github/workflows/webgl.yml"
-#       - ".github/scripts/stage-webgl.mjs"
+# Manual only. This workflow does not run on pushes to main, and it never
+# pushes to either repo's main. A successful build opens a pull request on
+# pretty-in-pain-studio from a branch cut off that repo's main.
 on:
   workflow_dispatch:
 
-# Wait instead of cancelling. A cancelled job can delete the live release
-# and exit before the replacement is published.
 concurrency:
-  group: webgl-release
+  group: webgl-${{ github.sha }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+  actions: write
 
 jobs:
   build:
@@ -65,34 +57,81 @@ jobs:
           path: staging/
           if-no-files-found: error
 
-      - name: Publish webgl release
+      - name: Open website pull request
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.WEBSITE_REPO_TOKEN }}
+          WEBSITE_REPOSITORY: davidsjlee/pretty-in-pain-studio
+          GIT_AUTHOR_NAME: spoonie-adventure
+          GIT_AUTHOR_EMAIL: spoonie-adventure@users.noreply.github.com
+          GIT_COMMITTER_NAME: spoonie-adventure
+          GIT_COMMITTER_EMAIL: spoonie-adventure@users.noreply.github.com
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          if gh release view webgl --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete webgl --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "Set WEBSITE_REPO_TOKEN (contents and pull requests write on ${WEBSITE_REPOSITORY})."
+            exit 1
           fi
 
-          files=(
-            staging/game.loader.js
-            staging/game.framework.js.gz
-            staging/game.wasm.gz
-            staging/game.data.gz
-          )
-          if [ -f staging/StreamingAssets.zip ]; then
-            files+=(staging/StreamingAssets.zip)
+          branch="game/webgl-${GITHUB_SHA}"
+          case "$branch" in
+            game/webgl-*) ;;
+            *) echo "Refusing to push unexpected ref: ${branch}"; exit 1 ;;
+          esac
+
+          large=$(find staging -type f -size +99M -print)
+          if [ -n "$large" ]; then
+            echo "These files are over 99 MiB and GitHub may reject them:"
+            echo "$large"
+            exit 1
           fi
 
-          cat > staging/release-notes.txt <<EOF
-          WebGL gzip build from ${GITHUB_SHA}.
+          work=$(mktemp -d)
+          gh repo clone "$WEBSITE_REPOSITORY" "$work" -- --depth 1 --branch main
+          cd "$work"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${WEBSITE_REPOSITORY}.git"
+          git checkout -b "$branch"
+          mkdir -p public/game/Build public/game/StreamingAssets
+          cp "$GITHUB_WORKSPACE/staging/game.loader.js" public/game/Build/
+          cp "$GITHUB_WORKSPACE/staging/game.framework.js.gz" public/game/Build/
+          cp "$GITHUB_WORKSPACE/staging/game.wasm.gz" public/game/Build/
+          cp "$GITHUB_WORKSPACE/staging/game.data.gz" public/game/Build/
+          if [ -f "$GITHUB_WORKSPACE/staging/StreamingAssets.zip" ]; then
+            unzip -o "$GITHUB_WORKSPACE/staging/StreamingAssets.zip" -d public/game/StreamingAssets
+          fi
 
-          pretty-in-pain-studio downloads this tag into public/game before next build.
-          game.loader.js is plain JavaScript. The other game.* files are already gzip, so do not compress them again.
-          StreamingAssets.zip is present only when the player build contains streaming assets. Unzip it into public/game/StreamingAssets/.
+          # public/game/Build is gitignored. Force-add so this branch can actually carry the build.
+          git add -f \
+            public/game/Build/game.loader.js \
+            public/game/Build/game.framework.js.gz \
+            public/game/Build/game.wasm.gz \
+            public/game/Build/game.data.gz
+          if [ -f "$GITHUB_WORKSPACE/staging/StreamingAssets.zip" ]; then
+            git add -f public/game/StreamingAssets
+          fi
+          if git diff --cached --quiet; then
+            echo "Website main already matches this build. No pull request opened."
+            exit 0
+          fi
+
+          git commit -m "Update WebGL build from ${GITHUB_SHA}"
+          git push --force origin "HEAD:${branch}"
+
+          body=$(cat <<EOF
+          WebGL gzip build from davidsjlee/spoonie-adventure@${GITHUB_SHA}.
+
+          Review the Vercel preview. The diff is binary. game.loader.js is plain JavaScript, and the .gz files are already gzip, so do not compress them again.
+          This branch was cut from main. Merging it is what publishes the game. This workflow does not push to main.
           EOF
-
-          gh release create webgl "${files[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "WebGL ${GITHUB_SHA}" \
-            --notes-file staging/release-notes.txt
+          )
+          if gh pr view "$branch" --repo "$WEBSITE_REPOSITORY" >/dev/null 2>&1; then
+            gh pr edit "$branch" --repo "$WEBSITE_REPOSITORY" --body "$body"
+            echo "Updated pull request for ${branch}"
+          else
+            gh pr create \
+              --repo "$WEBSITE_REPOSITORY" \
+              --base main \
+              --head "$branch" \
+              --title "Update WebGL build" \
+              --body "$body"
+          fi
