@@ -1,0 +1,98 @@
+name: Build WebGL
+
+# Manual until the first run publishes a good `webgl` release.
+# After that, pushes to main that change the game can use:
+#   push:
+#     branches: [main]
+#     paths:
+#       - "Assets/**"
+#       - "Packages/**"
+#       - "ProjectSettings/**"
+#       - ".github/workflows/webgl.yml"
+#       - ".github/scripts/stage-webgl.mjs"
+on:
+  workflow_dispatch:
+
+# Wait instead of cancelling. A cancelled job can delete the live release
+# and exit before the replacement is published.
+concurrency:
+  group: webgl-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build gzip WebGL
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-WebGL-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Library-WebGL-
+
+      - name: Build Unity WebGL
+        uses: game-ci/unity-builder@v6
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          targetPlatform: WebGL
+          unityVersion: auto
+          buildsPath: build
+          # Unity 6000.6 WebGL images are on the -4 line. The action default is 3.
+          containerRegistryImageVersion: "4"
+          # Keep ProjectSettings bundleVersion (1.0). The site passes that version.
+          versioning: None
+
+      - name: Stage WebGL files
+        run: node .github/scripts/stage-webgl.mjs build staging
+
+      - name: Upload staged build
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgl
+          path: staging/
+          if-no-files-found: error
+
+      - name: Publish webgl release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view webgl --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete webgl --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+
+          files=(
+            staging/game.loader.js
+            staging/game.framework.js.gz
+            staging/game.wasm.gz
+            staging/game.data.gz
+          )
+          if [ -f staging/StreamingAssets.zip ]; then
+            files+=(staging/StreamingAssets.zip)
+          fi
+
+          cat > staging/release-notes.txt <<EOF
+          WebGL gzip build from ${GITHUB_SHA}.
+
+          pretty-in-pain-studio downloads this tag into public/game before next build.
+          game.loader.js is plain JavaScript. The other game.* files are already gzip, so do not compress them again.
+          StreamingAssets.zip is present only when the player build contains streaming assets. Unzip it into public/game/StreamingAssets/.
+          EOF
+
+          gh release create webgl "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "WebGL ${GITHUB_SHA}" \
+            --notes-file staging/release-notes.txt
